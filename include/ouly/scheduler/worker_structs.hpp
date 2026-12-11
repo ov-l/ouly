@@ -2,6 +2,7 @@
 #pragma once
 #include "ouly/utility/user_config.hpp"
 #include <compare>
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -83,5 +84,24 @@ concept TaskContext = requires(const T& ctx) {
   { ctx.template get_user_context<void>() } -> std::convertible_to<void*>;
   { T::this_context::get() } -> std::convertible_to<const T&>;
   { ctx.cooperative_wait(std::declval<std::binary_semaphore&>()) } -> std::same_as<void>;
+};
+
+/**
+ * @brief A scheduler whose workers can sleep while they wait cooperatively for a condition.
+ *
+ * cooperative_wait_until(worker, done) runs queued work on `worker` until `done()` holds and parks the
+ * thread when there is none; whoever makes `done()` true calls notify(worker) afterwards. Waits on a
+ * scheduler without this capability fall back to polling.
+ */
+template <typename S>
+concept ParkingScheduler = requires(S& scheduler, worker_id worker) {
+  { scheduler.notify(worker) } -> std::same_as<void>;
+  {
+    scheduler.cooperative_wait_until(worker,
+                                     []() -> bool
+                                     {
+                                       return true;
+                                     })
+  } -> std::same_as<void>;
 };
 } // namespace ouly

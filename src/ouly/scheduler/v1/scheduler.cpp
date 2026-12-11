@@ -14,6 +14,7 @@
 #include <ranges>
 #include <semaphore>
 #include <span>
+#include <utility>
 
 namespace ouly::v1
 {
@@ -24,6 +25,26 @@ thread_local ouly::detail::v1::worker const* g_worker = nullptr;
 thread_local ouly::worker_id g_worker_id = {};
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 thread_local uint32_t g_random_seed = 0;
+
+namespace
+{
+constexpr bool stats_compiled = OULY_SCHEDULER_STATS != 0;
+
+// Nesting depth of tasks on this thread, so a task that helps with other work while it waits is timed once.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+[[maybe_unused]] thread_local uint32_t g_task_depth = 0;
+
+auto now_ns() noexcept -> uint64_t
+{
+  return static_cast<uint64_t>(
+   std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+[[maybe_unused]] void add(std::atomic<uint64_t>& counter, uint64_t value) noexcept
+{
+  counter.fetch_add(value, std::memory_order_relaxed);
+}
+} // namespace
 
 // LCG constants for fast PRNG
 static constexpr uint32_t lcg_multiplier    = 1664525U;
@@ -64,8 +85,26 @@ inline void scheduler::do_work(workgroup_id id, worker_id thread, ouly::detail::
 {
   auto& worker            = ouly::detail::vector_access(workers_, thread.get_index()).get();
   worker.current_context_ = &ouly::detail::vector_access(worker.contexts_, id.get_index());
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-  work(*worker.current_context_);
+  if constexpr (stats_compiled)
+  {
+    if (g_task_depth++ == 0)
+    {
+      auto const start = now_ns();
+      work(*worker.current_context_);
+      auto& stats = ouly::detail::vector_access(stats_, thread.get_index());
+      add(stats.task_ns, now_ns() - start);
+      add(stats.tasks_executed, 1);
+    }
+    else
+    {
+      work(*worker.current_context_);
+    }
+    --g_task_depth;
+  }
+  else
+  {
+    work(*worker.current_context_);
+  }
   ouly::detail::vector_access(workgroups_, id.get_index()).sink_one_work();
 }
 
@@ -120,34 +159,33 @@ void scheduler::run_worker(worker_id thread, scheduler_worker_entry entry)
   entry(worker_id(thread.get_index()));
   entry = {};
 
+  bool woken = false;
   while (!stop_.load(std::memory_order_acquire))
   {
+    bool found_work = false;
     while (work(thread))
     {
+      found_work = true;
     }
-
-    auto& wake = ouly::detail::vector_access(wake_data_, thread.get_index()).get();
-
-    // Announce intent to sleep, then re-scan once: a producer that pushed work before
-    // observing status_ == false will not release a token, so the re-scan is what
-    // prevents a lost wakeup. The seq_cst fence orders status_ against the queue reads
-    // (Dekker-style pairing with the fence in wake_up()).
-    wake.status_.store(false, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-
-    if (work(thread))
+    if constexpr (stats_compiled)
     {
-      wake.status_.store(true, std::memory_order_relaxed);
+      if (woken && !found_work)
+      {
+        add(ouly::detail::vector_access(stats_, thread.get_index()).empty_wakes, 1);
+      }
+    }
+    woken = false;
+
+    if (!announce_park(thread))
+    {
       continue;
     }
-
     if (stop_.load(std::memory_order_acquire))
     {
       break;
     }
-
-    wake.event_.acquire();
-    wake.status_.store(true, std::memory_order_relaxed);
+    park(thread);
+    woken = true;
   }
 
   g_worker    = nullptr;
@@ -161,9 +199,16 @@ inline auto scheduler::work(worker_id thread) noexcept -> bool
 {
   ouly::detail::v1::work_item available_work{ouly::detail::v1::work_item::noinit};
 
-  auto id = get_work(thread, available_work);
+  uint64_t const scan_start = stats_compiled ? now_ns() : 0;
+  auto           id         = get_work(thread, available_work);
   if (!id)
   {
+    if constexpr (stats_compiled)
+    {
+      auto& stats = ouly::detail::vector_access(stats_, thread.get_index());
+      add(stats.failed_scan_ns, now_ns() - scan_start);
+      add(stats.failed_scans, 1);
+    }
     return false;
   }
   OULY_ASSERT(&ouly::detail::vector_access(ouly::detail::vector_access(workers_, thread.get_index()).get().contexts_,
@@ -323,7 +368,99 @@ void scheduler::wake_up(worker_id thread) noexcept
   }
   if (!wake.status_.exchange(true, std::memory_order_acq_rel))
   {
+    if constexpr (stats_compiled)
+    {
+      add(ouly::detail::vector_access(stats_, thread.get_index()).wake_tokens, 1);
+    }
     wake.event_.release();
+  }
+}
+
+void scheduler::notify(worker_id thread) noexcept
+{
+  wake_up(thread);
+}
+
+auto scheduler::announce_park(worker_id thread) noexcept -> bool
+{
+  auto& wake = ouly::detail::vector_access(wake_data_, thread.get_index()).get();
+
+  // Announce intent to sleep, then re-scan once: a producer that pushed work before
+  // observing status_ == false will not release a token, so the re-scan is what
+  // prevents a lost wakeup. The seq_cst fence orders status_ against the queue reads
+  // (Dekker-style pairing with the fence in wake_up()).
+  wake.status_.store(false, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+
+  if (work(thread))
+  {
+    wake.status_.store(true, std::memory_order_relaxed);
+    return false;
+  }
+  return true;
+}
+
+void scheduler::cancel_park(worker_id thread) noexcept
+{
+  ouly::detail::vector_access(wake_data_, thread.get_index()).get().status_.store(true, std::memory_order_relaxed);
+}
+
+void scheduler::park(worker_id thread) noexcept
+{
+  auto& wake = ouly::detail::vector_access(wake_data_, thread.get_index()).get();
+  if constexpr (stats_compiled)
+  {
+    auto const start = now_ns();
+    wake.event_.acquire();
+    auto& stats = ouly::detail::vector_access(stats_, thread.get_index());
+    add(stats.park_ns, now_ns() - start);
+    add(stats.parks, 1);
+  }
+  else
+  {
+    wake.event_.acquire();
+  }
+  wake.status_.store(true, std::memory_order_relaxed);
+}
+
+auto scheduler::stats_enabled() noexcept -> bool
+{
+  return stats_compiled;
+}
+
+auto scheduler::get_stats(worker_id thread) const noexcept -> scheduler_stats
+{
+  if (!stats_ || thread.get_index() >= worker_count_)
+  {
+    return {};
+  }
+  auto const& stats = ouly::detail::vector_access(stats_, thread.get_index());
+  return {
+   .tasks_executed = stats.tasks_executed.load(std::memory_order_relaxed),
+   .task_ns        = stats.task_ns.load(std::memory_order_relaxed),
+   .failed_scans   = stats.failed_scans.load(std::memory_order_relaxed),
+   .failed_scan_ns = stats.failed_scan_ns.load(std::memory_order_relaxed),
+   .parks          = stats.parks.load(std::memory_order_relaxed),
+   .park_ns        = stats.park_ns.load(std::memory_order_relaxed),
+   .empty_wakes    = stats.empty_wakes.load(std::memory_order_relaxed),
+   .wake_tokens    = stats.wake_tokens.load(std::memory_order_relaxed),
+  };
+}
+
+void scheduler::reset_stats() noexcept
+{
+  if (!stats_)
+  {
+    return;
+  }
+  for (uint32_t index = 0; index < worker_count_; ++index)
+  {
+    auto& stats = ouly::detail::vector_access(stats_, index);
+    for (auto* counter : {&stats.tasks_executed, &stats.task_ns, &stats.failed_scans, &stats.failed_scan_ns,
+                          &stats.parks, &stats.park_ns, &stats.empty_wakes, &stats.wake_tokens})
+    {
+      counter->store(0, std::memory_order_relaxed);
+    }
   }
 }
 
@@ -369,6 +506,10 @@ void scheduler::begin_execution(scheduler_worker_entry&& entry, void* user_conte
   workers_      = std::make_unique<aligned_worker[]>(worker_count_);
   group_ranges_ = std::make_unique<ouly::detail::v1::group_range[]>(worker_count_);
   wake_data_    = std::make_unique<aligned_wake_data[]>(worker_count_);
+  if constexpr (stats_compiled)
+  {
+    stats_ = std::make_unique<ouly::detail::v1::worker_stats[]>(worker_count_);
+  }
   // per-worker backoff is stored in each worker structure; no global init required
 
   threads_.reserve(worker_count_ - 1);

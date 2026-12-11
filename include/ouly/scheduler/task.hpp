@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <concepts>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -129,15 +130,34 @@ public:
     }
   }
 
-  void cooperative_wait(WC const& ctx) const noexcept
+  void cooperative_wait(WC const& ctx) noexcept
   {
     assert_not_waiting_on_ancestor();
-    while (!is_complete())
+    using scheduler_type = std::remove_cvref_t<decltype(ctx.get_scheduler())>;
+    if constexpr (ParkingScheduler<scheduler_type>)
     {
-      // only give up the time slice when there was nothing to help with
-      if (!ctx.get_scheduler().busy_work(ctx))
+      if (is_complete())
       {
-        std::this_thread::yield();
+        return;
+      }
+      // Completion schedules the waiter like any continuation, which wakes this thread.
+      waiter_continuation<scheduler_type> waiter(ctx.get_scheduler(), ctx.get_worker());
+      add_continuation(&waiter, ctx);
+      ctx.get_scheduler().cooperative_wait_until(ctx.get_worker(),
+                                                 [&waiter]() -> bool
+                                                 {
+                                                   return waiter.is_done();
+                                                 });
+    }
+    else
+    {
+      while (!is_complete())
+      {
+        // only give up the time slice when there was nothing to help with
+        if (!ctx.get_scheduler().busy_work(ctx))
+        {
+          std::this_thread::yield();
+        }
       }
     }
   }
@@ -210,6 +230,33 @@ private:
   struct completion_tag final : continuation_base<WC>
   {
     void schedule(WC const& /*ctx*/) noexcept final {}
+  };
+
+  /// A thread in cooperative_wait(), linked into the continuation list on its own stack.
+  template <typename Scheduler>
+  class waiter_continuation final : public continuation_base<WC>
+  {
+  public:
+    waiter_continuation(Scheduler& scheduler, worker_id worker) noexcept : scheduler_(&scheduler), worker_(worker) {}
+
+    void schedule(WC const& /*ctx*/) noexcept final
+    {
+      // Copied first: once done_ is set the waiter may return and this object is gone.
+      auto* scheduler = scheduler_;
+      auto  worker    = worker_;
+      done_.store(true, std::memory_order_release);
+      scheduler->notify(worker);
+    }
+
+    [[nodiscard]] auto is_done() const noexcept -> bool
+    {
+      return done_.load(std::memory_order_acquire);
+    }
+
+  private:
+    Scheduler*        scheduler_;
+    worker_id         worker_;
+    std::atomic<bool> done_{false};
   };
 
   /**
@@ -1157,7 +1204,7 @@ public:
       node->set_next(nodes_);
       nodes_ = node;
       outstanding_.fetch_add(1, std::memory_order_relaxed);
-      // Only a joiner parks on outstanding_, and only after setting closed_ under this same lock.
+      // Only a joiner sleeps on joinable_, and only after setting closed_ under this same lock.
       // Skipping the wake otherwise keeps the common submit path free of futex syscalls.
       wake_joiner = closed_;
     }
@@ -1169,7 +1216,7 @@ public:
     // before we get here; that is fine, the pending lambda still owns a reference to it.
     if (wake_joiner)
     {
-      outstanding_.notify_all();
+      joinable_.notify_all();
     }
     ctx.get_scheduler().submit(ctx, group,
                                [node](WC const& run_ctx) noexcept -> void
@@ -1200,14 +1247,18 @@ public:
       }
       release_nodes(nodes);
 
-      auto const count = outstanding_.load(std::memory_order_acquire);
-      if (count == 0)
-      {
-        break;
-      }
+      std::unique_lock lock(mutex_);
       if (!had_nodes)
       {
-        outstanding_.wait(count, std::memory_order_relaxed);
+        joinable_.wait(lock,
+                       [this]() -> bool
+                       {
+                         return nodes_ != nullptr || outstanding_.load(std::memory_order_acquire) == 0;
+                       });
+      }
+      if (outstanding_.load(std::memory_order_acquire) == 0)
+      {
+        break;
       }
     }
     rethrow_exception();
@@ -1220,11 +1271,13 @@ public:
       std::scoped_lock lock(mutex_);
       closed_ = true;
     }
-    auto count = outstanding_.load(std::memory_order_acquire);
-    while (count != 0)
     {
-      outstanding_.wait(count, std::memory_order_relaxed);
-      count = outstanding_.load(std::memory_order_acquire);
+      std::unique_lock lock(mutex_);
+      joinable_.wait(lock,
+                     [this]() -> bool
+                     {
+                       return outstanding_.load(std::memory_order_acquire) == 0;
+                     });
     }
     release_nodes(take_nodes());
     rethrow_exception();
@@ -1268,12 +1321,11 @@ private:
   static void complete_one(void* scope, std::exception_ptr exception) noexcept
   {
     auto* self = static_cast<basic_task_scope*>(scope);
-    // The decrement and the notify are both done under `mutex_` on purpose. A waiter that is
-    // parked on `outstanding_.wait(n)` returns as soon as the value differs from `n`, without
-    // needing the notify; without this lock it could therefore observe zero, leave join() and let
-    // the scope be destroyed while this thread is still about to touch `outstanding_`. Every path
-    // that may destroy the scope (join, reset, destructor) re-acquires `mutex_` after seeing the
-    // count reach zero, so taking it here orders that destruction after the notify below.
+    // The decrement and the notify are both done under `mutex_` on purpose. A thread that reads
+    // `outstanding_` without the lock (is_complete()) may see zero, leave and let the scope be
+    // destroyed while this thread is still about to notify. Every path that may destroy the scope
+    // (join, reset, destructor) re-acquires `mutex_` after seeing the count reach zero, so taking
+    // it here orders that destruction after the notify below.
     std::scoped_lock lock(self->mutex_);
     if (exception && !self->exception_)
     {
@@ -1281,7 +1333,7 @@ private:
     }
     if (self->outstanding_.fetch_sub(1, std::memory_order_acq_rel) == 1)
     {
-      self->outstanding_.notify_all();
+      self->joinable_.notify_all();
     }
   }
 
@@ -1317,6 +1369,10 @@ private:
   scheduler_allocator          allocator_;
   std::atomic<uint32_t>        outstanding_{0};
   mutable std::mutex           mutex_;
+  /// Signalled under `mutex_` when outstanding_ reaches zero, and after a node is added to a closed
+  /// scope. A condition variable rather than outstanding_.wait(): the latter polls and yields for
+  /// tens of microseconds before it sleeps.
+  std::condition_variable joinable_;
   detail::scope_node_base<WC>* nodes_ = nullptr;
   std::exception_ptr           exception_;
   bool                         closed_ = false;

@@ -299,10 +299,32 @@ public:
    */
   void cooperative_wait(context_type const& ctx)
   {
-    while (inflight_.load(std::memory_order_acquire) != 0)
+    if constexpr (ParkingScheduler<SchedulerType>)
     {
-      drain_main_nodes(ctx);
-      ctx.get_scheduler().busy_work(ctx);
+      {
+        std::lock_guard<spin_lock> lk(main_lock_);
+        OULY_ASSERT(waiter_scheduler_ == nullptr && "Only one thread may wait on a dynamic_flow_graph");
+        waiter_           = ctx.get_worker();
+        waiter_scheduler_ = &ctx.get_scheduler();
+      }
+      ctx.get_scheduler().cooperative_wait_until(ctx.get_worker(),
+                                                 [this, &ctx]() -> bool
+                                                 {
+                                                   drain_main_nodes(ctx);
+                                                   return inflight_.load(std::memory_order_acquire) == 0;
+                                                 });
+      // Taking main_lock_ also orders the caller's next step (which may destroy the graph) after the
+      // last finish_fire() has let go of it.
+      std::lock_guard<spin_lock> lk(main_lock_);
+      waiter_scheduler_ = nullptr;
+    }
+    else
+    {
+      while (inflight_.load(std::memory_order_acquire) != 0)
+      {
+        drain_main_nodes(ctx);
+        ctx.get_scheduler().busy_work(ctx);
+      }
     }
     drain_main_nodes(ctx);
   }
@@ -590,7 +612,20 @@ private:
   {
     notify_successors(fb->node_idx_, ctx);
     release_batch(fb);
-    inflight_.fetch_sub(1, std::memory_order_acq_rel);
+    if constexpr (ParkingScheduler<SchedulerType>)
+    {
+      // Under main_lock_ so a waiter that sees the graph go idle cannot leave cooperative_wait()
+      // (and destroy the graph) before this thread is done touching it.
+      std::lock_guard<spin_lock> lk(main_lock_);
+      if (inflight_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+      {
+        wake_waiter();
+      }
+    }
+    else
+    {
+      inflight_.fetch_sub(1, std::memory_order_acq_rel);
+    }
   }
 
   /// Deliver a trigger to every successor of a node.
@@ -614,6 +649,19 @@ private:
   {
     std::lock_guard<spin_lock> lk(main_lock_);
     main_ready_.push_back(fb);
+    if constexpr (ParkingScheduler<SchedulerType>)
+    {
+      wake_waiter();
+    }
+  }
+
+  /// Wakes the thread in cooperative_wait(), if any; called with main_lock_ held.
+  void wake_waiter() noexcept
+  {
+    if (waiter_scheduler_ != nullptr)
+    {
+      waiter_scheduler_->notify(waiter_);
+    }
   }
 
   /// Run all currently ready main-thread firings on the calling thread.
@@ -647,7 +695,9 @@ private:
   std::vector<std::unique_ptr<fire_batch>> batch_storage_;       ///< Owns all allocated batches.
 
   spin_lock                                      main_lock_;
-  ouly::small_vector<fire_batch*, NodeChunkSize> main_ready_; ///< Ready main-thread firings.
+  ouly::small_vector<fire_batch*, NodeChunkSize> main_ready_;                ///< Ready main-thread firings.
+  worker_id                                      waiter_;                    ///< Thread in cooperative_wait()
+  SchedulerType*                                 waiter_scheduler_{nullptr}; ///< Its scheduler; null when none waits
 };
 
 } // namespace ouly

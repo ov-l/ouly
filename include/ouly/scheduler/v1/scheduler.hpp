@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "ouly/scheduler/detail/allocation.hpp"
+#include "ouly/scheduler/detail/parking_event.hpp"
 #include "ouly/scheduler/detail/v1/worker.hpp"
 #include "ouly/scheduler/v1/task_context.hpp"
 #include "ouly/scheduler/worker_structs.hpp"
@@ -11,7 +12,6 @@
 #include <atomic>
 #include <functional>
 #include <new>
-#include <semaphore>
 #include <thread>
 #include <type_traits>
 
@@ -19,6 +19,26 @@ namespace ouly::v1
 {
 
 static constexpr uint32_t default_logical_task_divisior = 64;
+
+/**
+ * @brief What one worker did since begin_execution() or the last reset_stats(); all zero unless the
+ * library is built with OULY_SCHEDULER_STATS.
+ *
+ * Times are wall-clock nanoseconds. A failed scan is a search of every queue the worker may take from
+ * that found nothing, so failed_scan_ns is time spent spinning; park_ns is time asleep. An empty wake
+ * is a wake after which the worker found no work before parking again.
+ */
+struct scheduler_stats
+{
+  uint64_t tasks_executed = 0;
+  uint64_t task_ns        = 0;
+  uint64_t failed_scans   = 0;
+  uint64_t failed_scan_ns = 0;
+  uint64_t parks          = 0;
+  uint64_t park_ns        = 0;
+  uint64_t empty_wakes    = 0;
+  uint64_t wake_tokens    = 0;
+};
 /**
  * @brief A task scheduler that manages concurrent execution across multiple worker threads and workgroups
  *
@@ -300,6 +320,52 @@ public:
 
   OULY_API void wait_for_tasks();
 
+  /**
+   * @brief Wakes @p thread if it is parked in its idle loop or in cooperative_wait_until().
+   */
+  OULY_API void notify(worker_id thread) noexcept;
+
+  /**
+   * @brief Runs queued work on @p thread until @p done returns true, and parks the thread while there is none.
+   *
+   * Whoever makes @p done true must call notify(thread) after doing so. @p done is evaluated again
+   * after the worker announces that it is about to park, so a condition completed concurrently is
+   * never missed (the same pairing as the worker's own idle loop). @p thread must be the calling
+   * worker.
+   */
+  template <typename Done>
+  void cooperative_wait_until(worker_id thread, Done&& done)
+  {
+    while (!done())
+    {
+      if (busy_work(thread) || !announce_park(thread))
+      {
+        continue;
+      }
+      if (done())
+      {
+        cancel_park(thread);
+        return;
+      }
+      park(thread);
+    }
+  }
+
+  /**
+   * @brief Whether the library counts scheduler_stats (built with OULY_SCHEDULER_STATS).
+   */
+  [[nodiscard]] OULY_API static auto stats_enabled() noexcept -> bool;
+
+  /**
+   * @brief The counters of worker @p thread; zero when stats are not enabled.
+   */
+  [[nodiscard]] OULY_API auto get_stats(worker_id thread) const noexcept -> scheduler_stats;
+
+  /**
+   * @brief Restarts every worker's counters from zero.
+   */
+  OULY_API void reset_stats() noexcept;
+
 private:
   /**
    * @brief Submit a work for execution
@@ -312,6 +378,13 @@ private:
   void        finish_pending_tasks();
   inline void do_work(workgroup_id id, worker_id /*thread*/, ouly::v1::task_delegate& /*work*/) noexcept;
   void        wake_up(worker_id /*thread*/) noexcept;
+
+  /// Marks @p thread as about to sleep and scans once more; false (and awake again) if that scan ran work.
+  OULY_API auto announce_park(worker_id thread) noexcept -> bool;
+  /// Takes back an announce_park() whose caller no longer needs to sleep.
+  OULY_API void cancel_park(worker_id thread) noexcept;
+  /// Sleeps until notify() or a submit hands @p thread a wake token.
+  OULY_API void park(worker_id thread) noexcept;
   void        run_worker(worker_id /*thread*/, scheduler_worker_entry entry);
   auto        get_work(worker_id thread, ouly::v1::task_delegate& work) noexcept -> workgroup_id;
 
@@ -329,11 +402,10 @@ private:
   struct wake_data
   {
     std::atomic_bool status_{false};
-    // Counting (not binary) on purpose: the wake protocol can leave one stale token
-    // behind when a worker finds work during its pre-sleep double-check; a binary
-    // semaphore would hit UB (over-release) in that case. Stale tokens only cause a
-    // single spurious wakeup and are consumed by the next acquire.
-    std::counting_semaphore<> event_{0};
+    // Counting on purpose: the wake protocol can leave one stale token behind when a worker
+    // finds work during its pre-sleep double-check. A stale token only causes a single spurious
+    // wakeup and is consumed by the next acquire.
+    ouly::detail::parking_event event_;
   };
 
   using aligned_worker    = ouly::detail::cache_optimized_data<ouly::detail::v1::worker>;
@@ -345,6 +417,8 @@ private:
   std::unique_ptr<aligned_worker[]>                workers_;
   std::unique_ptr<ouly::detail::v1::group_range[]> group_ranges_;
   std::unique_ptr<aligned_wake_data[]>             wake_data_;
+  // Allocated only when the library counts stats.
+  std::unique_ptr<ouly::detail::v1::worker_stats[]> stats_;
 
   // Work groups - frequently accessed during work stealing
   std::vector<ouly::detail::v1::workgroup> workgroups_;

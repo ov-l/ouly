@@ -11,6 +11,7 @@
 #include "ouly/scheduler/spin_lock.hpp"
 #include "ouly/scheduler/v1/task_context.hpp"
 #include <array>
+#include <atomic>
 #include <cstdint>
 
 namespace ouly::detail::v1
@@ -58,6 +59,19 @@ struct worker
 
   // No local queues needed - work is organized per workgroup per worker
   // This eliminates the complexity of multiple queue types and work validation
+};
+
+/// Live counters behind ouly::v1::scheduler_stats; only built and updated with OULY_SCHEDULER_STATS.
+struct alignas(ouly::detail::cache_line_size) worker_stats
+{
+  std::atomic<uint64_t> tasks_executed{0};
+  std::atomic<uint64_t> task_ns{0};
+  std::atomic<uint64_t> failed_scans{0};
+  std::atomic<uint64_t> failed_scan_ns{0};
+  std::atomic<uint64_t> parks{0};
+  std::atomic<uint64_t> park_ns{0};
+  std::atomic<uint64_t> empty_wakes{0};
+  std::atomic<uint64_t> wake_tokens{0};
 };
 
 } // namespace ouly::detail::v1

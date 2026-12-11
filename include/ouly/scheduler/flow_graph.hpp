@@ -300,6 +300,7 @@ public:
 
     // mark the thread that initiated start; inline nodes will run here
     main_worker_id_              = ctx.get_worker();
+    scheduler_                   = &ctx.get_scheduler();
     total_inline_nodes_executed_ = 0;
 
     for (uint32_t node = 0; node < nodes_.size(); ++node)
@@ -376,6 +377,23 @@ public:
     {
       return;
     }
+    if constexpr (ParkingScheduler<SchedulerType>)
+    {
+      // Only the thread that called start() is woken when the graph finishes or an inline node
+      // becomes ready; another waiter polls instead.
+      if (ctx.get_worker() == main_worker_id_)
+      {
+        ctx.get_scheduler().cooperative_wait_until(ctx.get_worker(),
+                                                   [this, &ctx]() -> bool
+                                                   {
+                                                     poll_inline_nodes(ctx);
+                                                     return done_.try_acquire();
+                                                   });
+        started_.store(false, std::memory_order_release);
+        return;
+      }
+    }
+
     // If there are no inline nodes, we can defer to scheduler's cooperative wait
     if (inline_nodes_.empty())
     {
@@ -613,7 +631,8 @@ private:
   std::atomic<uint32_t> remaining_tasks_{0};             ///< Remaining unfinished tasks
   std::atomic_bool      started_{false};                 ///< Whether graph execution has started
   std::binary_semaphore done_{0};                        ///< Signaled when all tasks complete
-  worker_id             main_worker_id_;
+  worker_id             main_worker_id_;                 ///< The thread that called start(); runs inline nodes
+  SchedulerType*        scheduler_ = nullptr;            ///< The scheduler of the start() context
 
   /// Execute all tasks in a specific node
   void execute_node(uint32_t node_index, context_type const& ctx)
@@ -703,7 +722,15 @@ private:
 
   void signal_done() noexcept
   {
+    // Read before the release: once done_ is signalled the waiter may return and start() the
+    // graph again, rewriting both.
+    auto* scheduler = scheduler_;
+    auto  waiter    = main_worker_id_;
     done_.release();
+    if constexpr (ParkingScheduler<SchedulerType>)
+    {
+      scheduler->notify(waiter);
+    }
   }
 
   /// Notify successor nodes when a node completes
@@ -729,6 +756,10 @@ private:
           if (!successor.is_main_thread_only())
           {
             execute_node(successor_id, ctx);
+          }
+          else if constexpr (ParkingScheduler<SchedulerType>)
+          {
+            scheduler_->notify(main_worker_id_);
           }
         }
       }

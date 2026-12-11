@@ -19,6 +19,13 @@
 #define OULY_SCHEDULER_VERSION v2
 #endif
 
+#ifndef OULY_SCHEDULER_STATS
+// Count per-worker scheduler activity (v1::scheduler::get_stats). Only the library's scheduler
+// source reads it, so it takes effect when the library is built with it.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define OULY_SCHEDULER_STATS 0
+#endif
+
 #ifndef OULY_V3_SCHEDULER_SPIN_COUNT
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define OULY_V3_SCHEDULER_SPIN_COUNT 64
