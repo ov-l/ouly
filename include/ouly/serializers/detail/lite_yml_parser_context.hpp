@@ -7,13 +7,19 @@
 #include "ouly/reflection/visitor.hpp"
 #include "ouly/serializers/config.hpp"
 #include "ouly/serializers/detail/runtime_type_dispatch.hpp"
+#include "ouly/utility/common.hpp"
 #include "ouly/utility/detail/concepts.hpp"
 #include "ouly/utility/from_chars.hpp"
+#include <array>
 #include <charconv>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace ouly::detail
 {
@@ -96,6 +102,9 @@ struct in_context_base
  * This class maintains the current parsing state, manages a memory arena for
  * context objects, and implements the YAML context interface. It handles the
  * parsing of YAML documents into C++ objects through context handlers.
+ *
+ * The virtual overrides stay inline and forward to exported members, so the class has no key function and
+ * a shared library build does not need to export its vtable.
  */
 class parser_state final : public ouly::yml::context
 {
@@ -200,19 +209,7 @@ public:
    * Handles proxy contexts by traversing up to a non-proxy parent.
    * Calls post_init_object on the context being popped.
    */
-  void pop()
-  {
-    if (context_ != nullptr)
-    {
-      while (context_->is_proxy_ && (context_->parent_ != nullptr))
-      {
-        context_ = context_->parent_;
-      }
-      auto* parent = context_->parent_;
-      context_->post_init_object(this);
-      context_ = parent;
-    }
-  }
+  OULY_API void pop();
 
   /**
    * @brief Destroys a context object and releases its memory
@@ -234,12 +231,7 @@ public:
    */
   void begin_array() final
   {
-    if (context_ == nullptr)
-    {
-      throw std::runtime_error("Unexpected array after the document value");
-    }
-    // An explicitly empty sequence is still a value, including when it is an array item.
-    context_->has_value_ = true;
+    open_array();
   }
 
   /**
@@ -249,14 +241,7 @@ public:
    */
   void end_array() final
   {
-    if (context_ != nullptr)
-    {
-      if (!context_->has_value_)
-      {
-        pop();
-      }
-    }
-    pop();
+    close_array();
   }
 
   /**
@@ -275,13 +260,7 @@ public:
   /**
    * @brief Clears all contexts and resets the parser state
    */
-  void clear()
-  {
-    while (context_ != nullptr)
-    {
-      pop();
-    }
-  }
+  OULY_API void clear();
 
   /**
    * @brief Called when a new array item is encountered
@@ -290,15 +269,7 @@ public:
    */
   void begin_new_array_item() final
   {
-    if (context_ == nullptr)
-    {
-      throw std::runtime_error("Unexpected array item after the document value");
-    }
-    while (!context_->accepts_array_items() && context_->parent_ != nullptr)
-    {
-      pop();
-    }
-    context_ = context_->add_item(this);
+    open_array_item();
   }
 
   /**
@@ -308,11 +279,7 @@ public:
    */
   void set_key(std::string_view ikey) final
   {
-    if (context_ == nullptr)
-    {
-      throw std::runtime_error("Unexpected key after the document value");
-    }
-    context_ = context_->set_key(this, ikey);
+    open_key(ikey);
   }
 
   /**
@@ -322,20 +289,73 @@ public:
    */
   void set_value(std::string_view slice) final
   {
-    if (context_ == nullptr)
-    {
-      throw std::runtime_error("Unexpected scalar after the document value");
-    }
-    context_->has_value_ = true;
-    context_->set_value(this, slice);
-    pop();
+    assign_value(slice);
   }
+
+private:
+  OULY_API void open_array();
+  OULY_API void close_array();
+  OULY_API void open_array_item();
+  OULY_API void open_key(std::string_view ikey);
+  OULY_API void assign_value(std::string_view slice);
 };
+
+/**
+ * @brief Finds the first of `count` names equal to `key`
+ *
+ * @return The index of the name, or `count` when there is none
+ */
+[[nodiscard]] OULY_API auto find_field_name(std::string const* names, std::size_t count, std::string_view key) noexcept
+ -> std::size_t;
+
+[[nodiscard]] OULY_API auto is_null_scalar(std::string_view slice) noexcept -> bool;
+
+OULY_API void read_bool(bool& obj, std::string_view slice) noexcept;
+
+OULY_API void read_integer(char& obj, std::string_view slice);
+OULY_API void read_integer(signed char& obj, std::string_view slice);
+OULY_API void read_integer(unsigned char& obj, std::string_view slice);
+OULY_API void read_integer(short& obj, std::string_view slice);
+OULY_API void read_integer(unsigned short& obj, std::string_view slice);
+OULY_API void read_integer(int& obj, std::string_view slice);
+OULY_API void read_integer(unsigned int& obj, std::string_view slice);
+OULY_API void read_integer(long& obj, std::string_view slice);
+OULY_API void read_integer(unsigned long& obj, std::string_view slice);
+OULY_API void read_integer(long long& obj, std::string_view slice);
+OULY_API void read_integer(unsigned long long& obj, std::string_view slice);
+
+/**
+ * @brief Integral types without an overload above, such as wchar_t and char8_t
+ */
+template <std::integral T>
+void read_integer(T& obj, std::string_view slice)
+{
+  ouly::from_chars(slice, obj);
+}
+
+/**
+ * @brief Stays a template because some standard libraries have no floating point std::from_chars, and only the
+ * including code knows whether fast_float is available
+ */
+template <std::floating_point T>
+void read_float(T& obj, std::string_view slice)
+{
+  ouly::from_chars(slice, obj);
+}
+
+template <EnumLike T>
+void read_enum(T& obj, std::string_view slice)
+{
+  std::underlying_type_t<T> value = {};
+  read_integer(value, slice);
+  obj = static_cast<T>(value);
+}
+
+using aggregate_field_creator = auto (*)(parser_state*) -> in_context_base*;
 
 template <typename Class, typename Config>
 class in_context_impl : public in_context_base
 {
-  using pop_fn         = std::function<void(void*)>;
   using class_type     = std::decay_t<Class>;
   using transform_type = transform_t<Config>;
   using this_type      = in_context_impl<Class, Config>;
@@ -536,37 +556,6 @@ public:
     }
   }
 
-  template <typename TClassType>
-  static void read_bool(TClassType& obj, std::string_view slice)
-  {
-    using namespace std::string_view_literals;
-    obj = slice == "true"sv || slice == "True"sv || slice == "TRUE"sv;
-  }
-
-  template <typename TClassType>
-  static void read_integer(TClassType& obj, std::string_view slice)
-  {
-    using namespace std::string_view_literals;
-    from_chars(slice, obj);
-  }
-
-  template <typename TClassType>
-  static void read_float(TClassType& obj, std::string_view slice)
-  {
-    from_chars(slice, obj);
-  }
-
-  template <typename TClassType>
-  static void read_enum(TClassType& obj, std::string_view slice)
-  {
-    using tclass_type = std::decay_t<TClassType>;
-
-    std::underlying_type_t<tclass_type> value = {};
-    from_chars(slice, value);
-
-    obj = static_cast<tclass_type>(value);
-  }
-
   template <typename Base, typename TClassType>
   static auto read_key_in_pointer(TClassType& obj, parser_state* parser, std::string_view key)
   {
@@ -594,9 +583,8 @@ public:
   {
     using tclass_type = std::decay_t<TClassType>;
     using pvalue_type = pointer_class_type<tclass_type>;
-    using namespace std::string_view_literals;
 
-    if (slice == "null"sv)
+    if (is_null_scalar(slice))
     {
       obj = nullptr;
       return;
@@ -633,9 +621,7 @@ public:
   template <typename TClassType>
   static void read_optional(TClassType& obj, parser_state* parser, std::string_view slice)
   {
-    using namespace std::string_view_literals;
-
-    if (slice == "null"sv)
+    if (is_null_scalar(slice))
     {
       obj = {};
       return;
@@ -933,7 +919,7 @@ public:
     auto parent = static_cast<Base*>(object->parent_);
     if constexpr (PointerLike<typename Base::class_type> || OptionalLike<typename Base::class_type>)
     {
-      *get_field_ref<I>(parent->get()) = std::move(object->get());
+      get_field_ref<I>(*parent->get()) = std::move(object->get());
     }
     else
     {
@@ -943,40 +929,41 @@ public:
   }
 
   template <typename Base, typename TClassType, std::size_t I>
-  static void get_aggregate_field(in_context_base*& ret, parser_state* parser, std::string_view field_key,
-                                  auto const& field_names)
+  static auto create_aggregate_field(parser_state* parser) -> in_context_base*
   {
-    if (ret)
-    {
-      return;
-    }
-    if (std::get<I>(field_names) == field_key)
-    {
-      using type      = field_type<I, TClassType>;
-      ret             = parser->template create<in_context_impl<type, Config>>();
-      ret->post_init_ = &post_init_aggregate<Base, TClassType, I>;
-    }
+    using type      = field_type<I, TClassType>;
+    auto ret        = parser->template create<in_context_impl<type, Config>>();
+    ret->post_init_ = &post_init_aggregate<Base, TClassType, I>;
+    return ret;
+  }
+
+  template <typename Base, typename TClassType, std::size_t... I>
+  static constexpr auto aggregate_field_creators(std::index_sequence<I...> /*unused*/) noexcept
+   -> std::array<aggregate_field_creator, sizeof...(I)>
+  {
+    return {&create_aggregate_field<Base, TClassType, I>...};
   }
 
   template <typename Base, typename TClassType>
-  static auto read_aggregate([[maybe_unused]] TClassType& obj, parser_state* parser, std::string_view field_key)
+  static auto read_aggregate([[maybe_unused]] TClassType& obj, [[maybe_unused]] parser_state* parser,
+                             [[maybe_unused]] std::string_view field_key) -> in_context_base*
   {
-    using tclass_type = std::decay_t<TClassType>;
+    using tclass_type           = std::decay_t<TClassType>;
+    constexpr std::size_t count = aggregate_field_count<tclass_type>;
 
-    auto const&      field_names = get_cached_field_names<tclass_type, transform_type>();
-    in_context_base* ret         = nullptr;
-
-    [&]<std::size_t... I>(std::index_sequence<I...>, [[maybe_unused]] std::string_view key) -> void
+    if constexpr (count > 0)
     {
-      (get_aggregate_field<Base, tclass_type, I>(ret, parser, key, field_names), ...);
-    }(std::make_index_sequence<std::tuple_size_v<std::decay_t<decltype(field_names)>>>(), field_key);
+      static constexpr auto creators = aggregate_field_creators<Base, tclass_type>(std::make_index_sequence<count>());
 
-    if (ret == nullptr)
-    {
-      throw visitor_error(visitor_error::invalid_key);
+      auto const& field_names = get_cached_field_names<tclass_type, transform_type>();
+      auto const  index       = find_field_name(field_names.data(), count, field_key);
+      if (index < count)
+      {
+        return creators[index](parser);
+      }
     }
 
-    return ret;
+    throw visitor_error(visitor_error::invalid_key);
   }
 
 private:

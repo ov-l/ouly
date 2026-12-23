@@ -4,6 +4,7 @@
 #include "ouly/reflection/visitor.hpp"
 #include "ouly/serializers/lite_yml.hpp"
 #include <array>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1178,6 +1179,204 @@ array: []
   ouly::yml::from_string(ts, yml);
 
   REQUIRE(ts.array.empty());
+}
+
+TEST_CASE("yaml_object: Test aggregate field lookup")
+{
+  struct Document
+  {
+    int a   = 0;
+    int ab  = 0;
+    int abc = 0;
+  };
+
+  Document doc;
+  ouly::yml::from_string(doc, "abc: 3\na: 1\nab: 2\n");
+  REQUIRE(doc.a == 1);
+  REQUIRE(doc.ab == 2);
+  REQUIRE(doc.abc == 3);
+
+  ouly::yml::from_string(doc, "ab: 4\nab: 5\n");
+  REQUIRE(doc.a == 1);
+  REQUIRE(doc.ab == 5);
+  REQUIRE(doc.abc == 3);
+
+  for (auto const* yaml : {"b: 1\n", "A: 1\n", "abcd: 1\n", "a: 1\nunknown: 2\n"})
+  {
+    CAPTURE(yaml);
+    Document other;
+    REQUIRE_THROWS_MATCHES(ouly::yml::from_string(other, yaml), ouly::visitor_error,
+                           Catch::Matchers::Message("Invalid key"));
+  }
+}
+
+TEST_CASE("yaml_object: Test read struct without fields")
+{
+  struct Empty
+  {};
+
+  struct Holder
+  {
+    Empty nothing;
+    int   after = 0;
+
+    static constexpr auto reflect() noexcept
+    {
+      return ouly::bind(ouly::bind<"nothing", &Holder::nothing>(), ouly::bind<"after", &Holder::after>());
+    }
+  };
+
+  Empty empty;
+  REQUIRE_NOTHROW(ouly::yml::from_string(empty, ""));
+  REQUIRE_THROWS_AS(ouly::yml::from_string(empty, "a: 1\n"), ouly::visitor_error);
+
+  Holder holder;
+  ouly::yml::from_string(holder, "after: 7\n");
+  REQUIRE(holder.after == 7);
+  REQUIRE_THROWS_AS(ouly::yml::from_string(holder, "nothing:\n  a: 1\nafter: 8\n"), ouly::visitor_error);
+}
+
+TEST_CASE("yaml_object: Test read aggregate with nested, optional and pointer fields")
+{
+  struct Nested
+  {
+    int         value = 0;
+    std::string name;
+  };
+
+  struct Document
+  {
+    Nested                  child;
+    std::optional<int>      count;
+    std::optional<Nested>   maybe;
+    std::unique_ptr<int>    number;
+    std::unique_ptr<Nested> owned;
+    std::shared_ptr<Nested> shared;
+    int                     after = 0;
+  };
+
+  Document doc;
+  ouly::yml::from_string(doc, R"(
+child:
+  value: 1
+  name: one
+count: 2
+maybe:
+  value: 3
+  name: three
+number: 4
+owned:
+  value: 5
+  name: five
+shared:
+  value: 6
+  name: six
+after: 7
+)");
+
+  REQUIRE(doc.child.value == 1);
+  REQUIRE(doc.child.name == "one");
+  REQUIRE(doc.count.has_value());
+  REQUIRE(*doc.count == 2);
+  REQUIRE(doc.maybe.has_value());
+  REQUIRE(doc.maybe->value == 3);
+  REQUIRE(doc.maybe->name == "three");
+  REQUIRE(doc.number != nullptr);
+  REQUIRE(*doc.number == 4);
+  REQUIRE(doc.owned != nullptr);
+  REQUIRE(doc.owned->value == 5);
+  REQUIRE(doc.owned->name == "five");
+  REQUIRE(doc.shared != nullptr);
+  REQUIRE(doc.shared->value == 6);
+  REQUIRE(doc.shared->name == "six");
+  REQUIRE(doc.after == 7);
+
+  ouly::yml::from_string(doc, "count: null\nmaybe: null\nnumber: null\nowned: null\nshared: null\nafter: 8\n");
+  REQUIRE(!doc.count.has_value());
+  REQUIRE(!doc.maybe.has_value());
+  REQUIRE(doc.number == nullptr);
+  REQUIRE(doc.owned == nullptr);
+  REQUIRE(doc.shared == nullptr);
+  REQUIRE(doc.child.value == 1);
+  REQUIRE(doc.after == 8);
+
+  Document other;
+  REQUIRE_THROWS_AS(ouly::yml::from_string(other, "maybe:\n  unknown: 1\n"), ouly::visitor_error);
+  REQUIRE_THROWS_AS(ouly::yml::from_string(other, "owned:\n  unknown: 1\n"), ouly::visitor_error);
+}
+
+TEST_CASE("yaml_object: Test read every scalar kind")
+{
+  enum class Small : std::uint8_t
+  {
+    zero = 0,
+    two  = 2
+  };
+
+  struct Scalars
+  {
+    bool               flag      = false;
+    char               character = 0;
+    signed char        schar     = 0;
+    unsigned char      uchar     = 0;
+    short              sshort    = 0;
+    unsigned short     ushort_   = 0;
+    int                sint      = 0;
+    unsigned int       uint_     = 0;
+    long               slong     = 0;
+    unsigned long      ulong_    = 0;
+    long long          sllong    = 0;
+    unsigned long long ullong    = 0;
+    float              single    = 0.0F;
+    double             wide      = 0.0;
+    Small              small     = Small::zero;
+  };
+
+  Scalars doc;
+  ouly::yml::from_string(doc, R"(
+flag: TRUE
+character: 65
+schar: -128
+uchar: 255
+sshort: -32768
+ushort_: 0xFFFF
+sint: -42
+uint_: 017
+slong: -7
+ulong_: 7
+sllong: -9223372036854775807
+ullong: 18446744073709551615
+single: 0.5
+wide: -1.25e3
+small: 2
+)");
+
+  REQUIRE(doc.flag);
+  REQUIRE(doc.character == 'A');
+  REQUIRE(static_cast<int>(doc.schar) == -128);
+  REQUIRE(static_cast<int>(doc.uchar) == 255);
+  REQUIRE(doc.sshort == -32768);
+  REQUIRE(static_cast<int>(doc.ushort_) == 65535);
+  REQUIRE(doc.sint == -42);
+  REQUIRE(doc.uint_ == 15U);
+  REQUIRE(doc.slong == -7L);
+  REQUIRE(doc.ulong_ == 7UL);
+  REQUIRE(doc.sllong == -9223372036854775807LL);
+  REQUIRE(doc.ullong == 18446744073709551615ULL);
+  REQUIRE(doc.single == 0.5F);
+  REQUIRE(doc.wide == -1250.0);
+  REQUIRE(doc.small == Small::two);
+
+  ouly::yml::from_string(doc, "flag: yes\n");
+  REQUIRE(!doc.flag);
+
+  for (auto const* yaml : {"uchar: 256\n", "schar: 128\n", "uint_: -1\n", "sint: 1x\n", "sint: 1.5\n", "sint: 09\n",
+                           "single: x\n", "wide: 1.0x\n", "small: two\n", "small: 256\n"})
+  {
+    CAPTURE(yaml);
+    Scalars other;
+    REQUIRE_THROWS_AS(ouly::yml::from_string(other, yaml), std::runtime_error);
+  }
 }
 
 // NOLINTEND
