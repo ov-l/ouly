@@ -1236,23 +1236,24 @@ TEST_CASE("yaml_object: Test read struct without fields")
   REQUIRE_THROWS_AS(ouly::yml::from_string(holder, "nothing:\n  a: 1\nafter: 8\n"), ouly::visitor_error);
 }
 
+// Clang counts the fields of a struct held by an optional only when it is not local to a function.
+struct NestedFields
+{
+  int         value = 0;
+  std::string name;
+};
+
 TEST_CASE("yaml_object: Test read aggregate with nested, optional and pointer fields")
 {
-  struct Nested
-  {
-    int         value = 0;
-    std::string name;
-  };
-
   struct Document
   {
-    Nested                  child;
-    std::optional<int>      count;
-    std::optional<Nested>   maybe;
-    std::unique_ptr<int>    number;
-    std::unique_ptr<Nested> owned;
-    std::shared_ptr<Nested> shared;
-    int                     after = 0;
+    NestedFields                  child;
+    std::optional<int>            count;
+    std::optional<NestedFields>   maybe;
+    std::unique_ptr<int>          number;
+    std::unique_ptr<NestedFields> owned;
+    std::shared_ptr<NestedFields> shared;
+    int                           after = 0;
   };
 
   Document doc;
