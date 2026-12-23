@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ouly/utility/always_false.hpp"
+#include <cstddef>
 #include <type_traits>
 #include <utility>
 
@@ -15,7 +16,7 @@ def generate_aggregate_lookup_pattern(max_n):
     """
     Generate the C++ `aggregate_lookup` pattern with a maximum of `N` parameters.
     Args:
-        max_n (int): The maximum number of parameters to support.
+        max_n (int): The maximum number of parameters to support, `max_aggregate_fields` below.
     Returns:
         str: A string containing the generated C++ code.
     """
@@ -23,34 +24,29 @@ def generate_aggregate_lookup_pattern(max_n):
 #Add function header
     lines.append("template <class T, class Fn>")
     lines.append("// NOLINTNEXTLINE")
-    lines.append("[[nodiscard]] consteval auto aggregate_lookup(Fn&& fn, T&& obj) noexcept -> decltype(auto)")
+    lines.append("[[nodiscard]] constexpr auto aggregate_lookup(Fn&& fn, T&& obj) noexcept -> decltype(auto)")
     lines.append("{")
-    lines.append("    using type = std::remove_cvref_t<T>;")
-    lines.append("    // Iterate forward so that compiler finds the match quickly")
-    lines.append("    if constexpr (!requires {type{anyinit()};})")
-    lines.append("    // NOLINTNEXTLINE") 
-    lines.append("    {")
-    lines.append("        // No call")
-    lines.append("        return std::forward<Fn>(fn)();")
-    lines.append("    }")
+    lines.append("  constexpr std::size_t count = aggregate_field_count<std::remove_cvref_t<T>>;")
+    lines.append("  if constexpr (count == 0)")
+    lines.append("  // NOLINTNEXTLINE")
+    lines.append("  {")
+    lines.append("    // No call")
+    lines.append("    return static_cast<Fn&&>(fn)();")
+    lines.append("  }")
     for i in range(1, max_n + 1):
-#Construct the condition
-        params = ", ".join(["anyinit()" for _ in range(i+1)])
-        requires_condition = f"!requires {{type{{{params}}};}}"
 #Construct the arguments and bindings
         bindings = ", ".join([f"arg{j}" for j in range(i)])
-        arguments = ", ".join([f"std::forward<decltype(arg{j})>(arg{j})" for j in range(i)])
-        lines.append(f"    else if constexpr ({requires_condition})")
-        lines.append("    {")
-        lines.append(f"        // {i}")
-        lines.append(f"        auto&& [{bindings}] = std::forward<T>(obj);")
-        lines.append(f"        return std::forward<Fn>(fn)({arguments});")
-        lines.append("    }")
-    lines.append("    else")
-    lines.append("    {")
-    lines.append(f"        static_assert(always_false<T>, \"This type has {max_n} members, for streaming, split it up into multiple classes.\");") 
-    lines.append("        return std::forward<Fn>(fn)();") 
-    lines.append("    }")
+        arguments = ", ".join([f"static_cast<decltype(arg{j})&&>(arg{j})" for j in range(i)])
+        lines.append(f"  else if constexpr (count == {i})")
+        lines.append("  {")
+        lines.append(f"    auto&& [{bindings}] = static_cast<T&&>(obj);")
+        lines.append(f"    return static_cast<Fn&&>(fn)({arguments});")
+        lines.append("  }")
+    lines.append("  else")
+    lines.append("  {")
+    lines.append(f"    static_assert(always_false<T>, \"This type has more than {max_n} members, for streaming, split it up into multiple classes.\");")
+    lines.append("    return static_cast<Fn&&>(fn)();")
+    lines.append("  }")
     lines.append("}")
 #Join all lines and return the result
     return "\n".join(lines)
@@ -71,6 +67,32 @@ struct anyinit
   operator T() const noexcept;
 };
 
+inline constexpr std::size_t max_aggregate_fields = 64;
+
+template <typename T, typename... Init>
+concept BraceInitializableFrom = requires { T{Init()...}; };
+
+template <typename T, typename... Init>
+consteval auto count_aggregate_fields() noexcept -> std::size_t
+{
+  // Iterate forward so that compiler finds the match quickly
+  if constexpr (sizeof...(Init) > max_aggregate_fields || !BraceInitializableFrom<T, Init..., anyinit>)
+  {
+    return sizeof...(Init);
+  }
+  else
+  {
+    return count_aggregate_fields<T, Init..., anyinit>();
+  }
+}
+
+/**
+ * @brief Number of initializers an aggregate accepts, evaluated once per type because every aggregate_lookup needs it.
+ * Types with more than max_aggregate_fields fields report max_aggregate_fields + 1.
+ */
+template <typename T>
+inline constexpr std::size_t aggregate_field_count = count_aggregate_fields<T>();
+
 template <typename T>
 extern T const xobj{};
 
@@ -82,1579 +104,1393 @@ template <class T, class Fn>
 // NOLINTNEXTLINE
 [[nodiscard]] constexpr auto aggregate_lookup(Fn&& fn) noexcept -> decltype(auto)
 {
-  return aggregate_lookup(std::forward<Fn>(fn), xobj<std::remove_cvref_t<T>>);
+  return aggregate_lookup(static_cast<Fn&&>(fn), xobj<std::remove_cvref_t<T>>);
 }
+
 template <class T, class Fn>
 // NOLINTNEXTLINE
 [[nodiscard]] constexpr auto aggregate_lookup(Fn&& fn, T&& obj) noexcept -> decltype(auto)
 {
-  using type = std::remove_cvref_t<T>;
-  // Iterate forward so that compiler finds the match quickly
-  if constexpr (!requires { type{anyinit()}; })
+  constexpr std::size_t count = aggregate_field_count<std::remove_cvref_t<T>>;
+  if constexpr (count == 0)
   // NOLINTNEXTLINE
   {
     // No call
-    return std::forward<Fn>(fn)();
+    return static_cast<Fn&&>(fn)();
   }
-  else if constexpr (!requires { type{anyinit(), anyinit()}; })
+  else if constexpr (count == 1)
   {
-    // 1
-    auto&& [arg0] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(std::forward<decltype(arg0)>(arg0));
+    auto&& [arg0] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(static_cast<decltype(arg0)&&>(arg0));
   }
-  else if constexpr (!requires { type{anyinit(), anyinit(), anyinit()}; })
+  else if constexpr (count == 2)
   {
-    // 2
-    auto&& [arg0, arg1] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1));
+    auto&& [arg0, arg1] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1));
   }
-  else if constexpr (!requires { type{anyinit(), anyinit(), anyinit(), anyinit()}; })
+  else if constexpr (count == 3)
   {
-    // 3
-    auto&& [arg0, arg1, arg2] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1),
-                                std::forward<decltype(arg2)>(arg2));
+    auto&& [arg0, arg1, arg2] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1),
+                                 static_cast<decltype(arg2)&&>(arg2));
   }
-  else if constexpr (!requires { type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit()}; })
+  else if constexpr (count == 4)
   {
-    // 4
-    auto&& [arg0, arg1, arg2, arg3] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1),
-                                std::forward<decltype(arg2)>(arg2), std::forward<decltype(arg3)>(arg3));
+    auto&& [arg0, arg1, arg2, arg3] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1),
+                                 static_cast<decltype(arg2)&&>(arg2), static_cast<decltype(arg3)&&>(arg3));
   }
-  else if constexpr (!requires { type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()}; })
+  else if constexpr (count == 5)
   {
-    // 5
-    auto&& [arg0, arg1, arg2, arg3, arg4] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1),
-                                std::forward<decltype(arg2)>(arg2), std::forward<decltype(arg3)>(arg3),
-                                std::forward<decltype(arg4)>(arg4));
+    auto&& [arg0, arg1, arg2, arg3, arg4] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1),
+                                 static_cast<decltype(arg2)&&>(arg2), static_cast<decltype(arg3)&&>(arg3),
+                                 static_cast<decltype(arg4)&&>(arg4));
   }
-  else if constexpr (!requires { type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()}; })
+  else if constexpr (count == 6)
   {
-    // 6
-    auto&& [arg0, arg1, arg2, arg3, arg4, arg5] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1),
-                                std::forward<decltype(arg2)>(arg2), std::forward<decltype(arg3)>(arg3),
-                                std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5));
+    auto&& [arg0, arg1, arg2, arg3, arg4, arg5] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1),
+                                 static_cast<decltype(arg2)&&>(arg2), static_cast<decltype(arg3)&&>(arg3),
+                                 static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 7)
   {
-    // 7
-    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1),
-                                std::forward<decltype(arg2)>(arg2), std::forward<decltype(arg3)>(arg3),
-                                std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-                                std::forward<decltype(arg6)>(arg6));
+    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1),
+                                 static_cast<decltype(arg2)&&>(arg2), static_cast<decltype(arg3)&&>(arg3),
+                                 static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+                                 static_cast<decltype(arg6)&&>(arg6));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 8)
   {
-    // 8
-    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1),
-                                std::forward<decltype(arg2)>(arg2), std::forward<decltype(arg3)>(arg3),
-                                std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-                                std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7));
+    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1),
+                                 static_cast<decltype(arg2)&&>(arg2), static_cast<decltype(arg3)&&>(arg3),
+                                 static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+                                 static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 9)
   {
-    // 9
-    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8));
+    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 10)
   {
-    // 10
-    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1),
-                                std::forward<decltype(arg2)>(arg2), std::forward<decltype(arg3)>(arg3),
-                                std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-                                std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7),
-                                std::forward<decltype(arg8)>(arg8), std::forward<decltype(arg9)>(arg9));
+    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1),
+                                 static_cast<decltype(arg2)&&>(arg2), static_cast<decltype(arg3)&&>(arg3),
+                                 static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+                                 static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7),
+                                 static_cast<decltype(arg8)&&>(arg8), static_cast<decltype(arg9)&&>(arg9));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 11)
   {
-    // 11
-    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10));
+    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 12)
   {
-    // 12
-    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11));
+    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 13)
   {
-    // 13
-    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12));
+    auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 14)
   {
-    // 14
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 15)
   {
-    // 15
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 16)
   {
-    // 16
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 17)
   {
-    // 17
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15,
-            arg16] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16));
+            arg16] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 18)
   {
-    // 18
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17));
+            arg17] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 19)
   {
-    // 19
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18));
+            arg17, arg18] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 20)
   {
-    // 20
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19));
+            arg17, arg18, arg19] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 21)
   {
-    // 21
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19, arg20] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20));
+            arg17, arg18, arg19, arg20] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 22)
   {
-    // 22
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19, arg20, arg21] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21));
+            arg17, arg18, arg19, arg20, arg21] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 23)
   {
-    // 23
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19, arg20, arg21, arg22] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22));
+            arg17, arg18, arg19, arg20, arg21, arg22] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 24)
   {
-    // 24
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19, arg20, arg21, arg22, arg23] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23));
+            arg17, arg18, arg19, arg20, arg21, arg22, arg23] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 25)
   {
-    // 25
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24));
+            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 26)
   {
-    // 26
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25));
+            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 27)
   {
-    // 27
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26));
+            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 28)
   {
-    // 28
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27));
+            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 29)
   {
-    // 29
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
-            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28));
+            arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 30)
   {
-    // 30
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 31)
   {
-    // 31
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 32)
   {
-    // 32
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 33)
   {
-    // 33
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32));
+            arg32] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 34)
   {
-    // 34
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33));
+            arg32, arg33] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 35)
   {
-    // 35
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34));
+            arg32, arg33, arg34] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 36)
   {
-    // 36
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34, arg35] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35));
+            arg32, arg33, arg34, arg35] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 37)
   {
-    // 37
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34, arg35, arg36] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36));
+            arg32, arg33, arg34, arg35, arg36] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 38)
   {
-    // 38
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34, arg35, arg36, arg37] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37));
+            arg32, arg33, arg34, arg35, arg36, arg37] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 39)
   {
-    // 39
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34, arg35, arg36, arg37, arg38] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38));
+            arg32, arg33, arg34, arg35, arg36, arg37, arg38] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 40)
   {
-    // 40
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39));
+            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 41)
   {
-    // 41
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40));
+            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 42)
   {
-    // 42
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41));
+            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 43)
   {
-    // 43
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42));
+            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 44)
   {
-    // 44
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
-            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43));
+            arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 45)
   {
-    // 45
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 46)
   {
-    // 46
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 47)
   {
-    // 47
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 48)
   {
-    // 48
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47));
+            arg47] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 49)
   {
-    // 49
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48));
+            arg47, arg48] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 50)
   {
-    // 50
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49));
+            arg47, arg48, arg49] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 51)
   {
-    // 51
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49, arg50] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50));
+            arg47, arg48, arg49, arg50] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 52)
   {
-    // 52
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49, arg50, arg51] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51));
+            arg47, arg48, arg49, arg50, arg51] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 53)
   {
-    // 53
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49, arg50, arg51, arg52] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52));
+            arg47, arg48, arg49, arg50, arg51, arg52] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 54)
   {
-    // 54
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49, arg50, arg51, arg52, arg53] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53));
+            arg47, arg48, arg49, arg50, arg51, arg52, arg53] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 55)
   {
-    // 55
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54));
+            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit()};
-                     })
+  else if constexpr (count == 56)
   {
-    // 56
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54), std::forward<decltype(arg55)>(arg55));
+            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54), static_cast<decltype(arg55)&&>(arg55));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 57)
   {
-    // 57
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54), std::forward<decltype(arg55)>(arg55), std::forward<decltype(arg56)>(arg56));
+            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54), static_cast<decltype(arg55)&&>(arg55),
+     static_cast<decltype(arg56)&&>(arg56));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 58)
   {
-    // 58
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56, arg57] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54), std::forward<decltype(arg55)>(arg55), std::forward<decltype(arg56)>(arg56),
-     std::forward<decltype(arg57)>(arg57));
+            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56, arg57] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54), static_cast<decltype(arg55)&&>(arg55),
+     static_cast<decltype(arg56)&&>(arg56), static_cast<decltype(arg57)&&>(arg57));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 59)
   {
-    // 59
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
-            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56, arg57, arg58] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54), std::forward<decltype(arg55)>(arg55), std::forward<decltype(arg56)>(arg56),
-     std::forward<decltype(arg57)>(arg57), std::forward<decltype(arg58)>(arg58));
+            arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56, arg57, arg58] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54), static_cast<decltype(arg55)&&>(arg55),
+     static_cast<decltype(arg56)&&>(arg56), static_cast<decltype(arg57)&&>(arg57),
+     static_cast<decltype(arg58)&&>(arg58));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 60)
   {
-    // 60
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
             arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56, arg57, arg58, arg59] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54), std::forward<decltype(arg55)>(arg55), std::forward<decltype(arg56)>(arg56),
-     std::forward<decltype(arg57)>(arg57), std::forward<decltype(arg58)>(arg58), std::forward<decltype(arg59)>(arg59));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54), static_cast<decltype(arg55)&&>(arg55),
+     static_cast<decltype(arg56)&&>(arg56), static_cast<decltype(arg57)&&>(arg57),
+     static_cast<decltype(arg58)&&>(arg58), static_cast<decltype(arg59)&&>(arg59));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 61)
   {
-    // 61
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
             arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56, arg57, arg58, arg59, arg60] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54), std::forward<decltype(arg55)>(arg55), std::forward<decltype(arg56)>(arg56),
-     std::forward<decltype(arg57)>(arg57), std::forward<decltype(arg58)>(arg58), std::forward<decltype(arg59)>(arg59),
-     std::forward<decltype(arg60)>(arg60));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54), static_cast<decltype(arg55)&&>(arg55),
+     static_cast<decltype(arg56)&&>(arg56), static_cast<decltype(arg57)&&>(arg57),
+     static_cast<decltype(arg58)&&>(arg58), static_cast<decltype(arg59)&&>(arg59),
+     static_cast<decltype(arg60)&&>(arg60));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 62)
   {
-    // 62
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
             arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56, arg57, arg58, arg59, arg60, arg61] =
-     std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54), std::forward<decltype(arg55)>(arg55), std::forward<decltype(arg56)>(arg56),
-     std::forward<decltype(arg57)>(arg57), std::forward<decltype(arg58)>(arg58), std::forward<decltype(arg59)>(arg59),
-     std::forward<decltype(arg60)>(arg60), std::forward<decltype(arg61)>(arg61));
+     static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54), static_cast<decltype(arg55)&&>(arg55),
+     static_cast<decltype(arg56)&&>(arg56), static_cast<decltype(arg57)&&>(arg57),
+     static_cast<decltype(arg58)&&>(arg58), static_cast<decltype(arg59)&&>(arg59),
+     static_cast<decltype(arg60)&&>(arg60), static_cast<decltype(arg61)&&>(arg61));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit()};
-                     })
+  else if constexpr (count == 63)
   {
-    // 63
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
             arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56, arg57, arg58, arg59, arg60, arg61,
-            arg62] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54), std::forward<decltype(arg55)>(arg55), std::forward<decltype(arg56)>(arg56),
-     std::forward<decltype(arg57)>(arg57), std::forward<decltype(arg58)>(arg58), std::forward<decltype(arg59)>(arg59),
-     std::forward<decltype(arg60)>(arg60), std::forward<decltype(arg61)>(arg61), std::forward<decltype(arg62)>(arg62));
+            arg62] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54), static_cast<decltype(arg55)&&>(arg55),
+     static_cast<decltype(arg56)&&>(arg56), static_cast<decltype(arg57)&&>(arg57),
+     static_cast<decltype(arg58)&&>(arg58), static_cast<decltype(arg59)&&>(arg59),
+     static_cast<decltype(arg60)&&>(arg60), static_cast<decltype(arg61)&&>(arg61),
+     static_cast<decltype(arg62)&&>(arg62));
   }
-  else if constexpr (!requires {
-                       type{anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(), anyinit(),
-                            anyinit()};
-                     })
+  else if constexpr (count == 64)
   {
-    // 64
     auto&& [arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13, arg14, arg15, arg16,
             arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24, arg25, arg26, arg27, arg28, arg29, arg30, arg31,
             arg32, arg33, arg34, arg35, arg36, arg37, arg38, arg39, arg40, arg41, arg42, arg43, arg44, arg45, arg46,
             arg47, arg48, arg49, arg50, arg51, arg52, arg53, arg54, arg55, arg56, arg57, arg58, arg59, arg60, arg61,
-            arg62, arg63] = std::forward<T>(obj);
-    return std::forward<Fn>(fn)(
-     std::forward<decltype(arg0)>(arg0), std::forward<decltype(arg1)>(arg1), std::forward<decltype(arg2)>(arg2),
-     std::forward<decltype(arg3)>(arg3), std::forward<decltype(arg4)>(arg4), std::forward<decltype(arg5)>(arg5),
-     std::forward<decltype(arg6)>(arg6), std::forward<decltype(arg7)>(arg7), std::forward<decltype(arg8)>(arg8),
-     std::forward<decltype(arg9)>(arg9), std::forward<decltype(arg10)>(arg10), std::forward<decltype(arg11)>(arg11),
-     std::forward<decltype(arg12)>(arg12), std::forward<decltype(arg13)>(arg13), std::forward<decltype(arg14)>(arg14),
-     std::forward<decltype(arg15)>(arg15), std::forward<decltype(arg16)>(arg16), std::forward<decltype(arg17)>(arg17),
-     std::forward<decltype(arg18)>(arg18), std::forward<decltype(arg19)>(arg19), std::forward<decltype(arg20)>(arg20),
-     std::forward<decltype(arg21)>(arg21), std::forward<decltype(arg22)>(arg22), std::forward<decltype(arg23)>(arg23),
-     std::forward<decltype(arg24)>(arg24), std::forward<decltype(arg25)>(arg25), std::forward<decltype(arg26)>(arg26),
-     std::forward<decltype(arg27)>(arg27), std::forward<decltype(arg28)>(arg28), std::forward<decltype(arg29)>(arg29),
-     std::forward<decltype(arg30)>(arg30), std::forward<decltype(arg31)>(arg31), std::forward<decltype(arg32)>(arg32),
-     std::forward<decltype(arg33)>(arg33), std::forward<decltype(arg34)>(arg34), std::forward<decltype(arg35)>(arg35),
-     std::forward<decltype(arg36)>(arg36), std::forward<decltype(arg37)>(arg37), std::forward<decltype(arg38)>(arg38),
-     std::forward<decltype(arg39)>(arg39), std::forward<decltype(arg40)>(arg40), std::forward<decltype(arg41)>(arg41),
-     std::forward<decltype(arg42)>(arg42), std::forward<decltype(arg43)>(arg43), std::forward<decltype(arg44)>(arg44),
-     std::forward<decltype(arg45)>(arg45), std::forward<decltype(arg46)>(arg46), std::forward<decltype(arg47)>(arg47),
-     std::forward<decltype(arg48)>(arg48), std::forward<decltype(arg49)>(arg49), std::forward<decltype(arg50)>(arg50),
-     std::forward<decltype(arg51)>(arg51), std::forward<decltype(arg52)>(arg52), std::forward<decltype(arg53)>(arg53),
-     std::forward<decltype(arg54)>(arg54), std::forward<decltype(arg55)>(arg55), std::forward<decltype(arg56)>(arg56),
-     std::forward<decltype(arg57)>(arg57), std::forward<decltype(arg58)>(arg58), std::forward<decltype(arg59)>(arg59),
-     std::forward<decltype(arg60)>(arg60), std::forward<decltype(arg61)>(arg61), std::forward<decltype(arg62)>(arg62),
-     std::forward<decltype(arg63)>(arg63));
+            arg62, arg63] = static_cast<T&&>(obj);
+    return static_cast<Fn&&>(fn)(
+     static_cast<decltype(arg0)&&>(arg0), static_cast<decltype(arg1)&&>(arg1), static_cast<decltype(arg2)&&>(arg2),
+     static_cast<decltype(arg3)&&>(arg3), static_cast<decltype(arg4)&&>(arg4), static_cast<decltype(arg5)&&>(arg5),
+     static_cast<decltype(arg6)&&>(arg6), static_cast<decltype(arg7)&&>(arg7), static_cast<decltype(arg8)&&>(arg8),
+     static_cast<decltype(arg9)&&>(arg9), static_cast<decltype(arg10)&&>(arg10), static_cast<decltype(arg11)&&>(arg11),
+     static_cast<decltype(arg12)&&>(arg12), static_cast<decltype(arg13)&&>(arg13),
+     static_cast<decltype(arg14)&&>(arg14), static_cast<decltype(arg15)&&>(arg15),
+     static_cast<decltype(arg16)&&>(arg16), static_cast<decltype(arg17)&&>(arg17),
+     static_cast<decltype(arg18)&&>(arg18), static_cast<decltype(arg19)&&>(arg19),
+     static_cast<decltype(arg20)&&>(arg20), static_cast<decltype(arg21)&&>(arg21),
+     static_cast<decltype(arg22)&&>(arg22), static_cast<decltype(arg23)&&>(arg23),
+     static_cast<decltype(arg24)&&>(arg24), static_cast<decltype(arg25)&&>(arg25),
+     static_cast<decltype(arg26)&&>(arg26), static_cast<decltype(arg27)&&>(arg27),
+     static_cast<decltype(arg28)&&>(arg28), static_cast<decltype(arg29)&&>(arg29),
+     static_cast<decltype(arg30)&&>(arg30), static_cast<decltype(arg31)&&>(arg31),
+     static_cast<decltype(arg32)&&>(arg32), static_cast<decltype(arg33)&&>(arg33),
+     static_cast<decltype(arg34)&&>(arg34), static_cast<decltype(arg35)&&>(arg35),
+     static_cast<decltype(arg36)&&>(arg36), static_cast<decltype(arg37)&&>(arg37),
+     static_cast<decltype(arg38)&&>(arg38), static_cast<decltype(arg39)&&>(arg39),
+     static_cast<decltype(arg40)&&>(arg40), static_cast<decltype(arg41)&&>(arg41),
+     static_cast<decltype(arg42)&&>(arg42), static_cast<decltype(arg43)&&>(arg43),
+     static_cast<decltype(arg44)&&>(arg44), static_cast<decltype(arg45)&&>(arg45),
+     static_cast<decltype(arg46)&&>(arg46), static_cast<decltype(arg47)&&>(arg47),
+     static_cast<decltype(arg48)&&>(arg48), static_cast<decltype(arg49)&&>(arg49),
+     static_cast<decltype(arg50)&&>(arg50), static_cast<decltype(arg51)&&>(arg51),
+     static_cast<decltype(arg52)&&>(arg52), static_cast<decltype(arg53)&&>(arg53),
+     static_cast<decltype(arg54)&&>(arg54), static_cast<decltype(arg55)&&>(arg55),
+     static_cast<decltype(arg56)&&>(arg56), static_cast<decltype(arg57)&&>(arg57),
+     static_cast<decltype(arg58)&&>(arg58), static_cast<decltype(arg59)&&>(arg59),
+     static_cast<decltype(arg60)&&>(arg60), static_cast<decltype(arg61)&&>(arg61),
+     static_cast<decltype(arg62)&&>(arg62), static_cast<decltype(arg63)&&>(arg63));
   }
   else
   {
-    static_assert(always_false<T>, "This type has 64 members, for streaming, split it up into multiple classes.");
-    return std::forward<Fn>(fn)();
+    static_assert(always_false<T>,
+                  "This type has more than 64 members, for streaming, split it up into multiple classes.");
+    return static_cast<Fn&&>(fn)();
   }
 }
 

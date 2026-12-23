@@ -696,9 +696,11 @@ void visit_aggregate(Class& obj, Visitor& visitor)
 
   auto const& field_names = get_cached_field_names<tclass_type, typename Visitor::transform_type>();
 
+  [[maybe_unused]] auto const slots = get_field_slots(obj);
+
   [&]<std::size_t... I>(std::index_sequence<I...>) -> auto
   {
-    ((process_field(obj, get_field_ref<I>(obj), object_visitor, std::get<I>(field_names))), ...);
+    ((process_field(obj, field_slot_at<I>(slots).member_, object_visitor, std::get<I>(field_names))), ...);
   }(std::make_index_sequence<std::tuple_size_v<std::decay_t<decltype(field_names)>>>());
 
   if constexpr (is_reader<Visitor>)

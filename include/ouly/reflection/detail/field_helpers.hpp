@@ -5,7 +5,12 @@
 #include "ouly/reflection/detail/deduced_types.hpp"
 #include "ouly/reflection/detail/derived_concepts.hpp"
 
+#include <array>
+#include <cstddef>
 #include <source_location>
+#include <string>
+#include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -62,6 +67,52 @@ struct field_ref
 template <class T>
 field_ref(T&) -> field_ref<T>;
 
+template <std::size_t I, typename M>
+struct field_slot
+{
+  field_ref<M> ref_;
+};
+
+template <typename Indices, typename... M>
+struct field_slots;
+
+/**
+ * @brief References to every field of an aggregate. A slot is found by base class deduction, which is much cheaper to
+ * compile than std::tuple for wide structs.
+ */
+template <std::size_t... I, typename... M>
+struct field_slots<std::index_sequence<I...>, M...> : field_slot<I, M>...
+{};
+
+struct field_slots_builder
+{
+  template <typename... Args>
+  constexpr auto operator()(Args&&... args) const noexcept
+  {
+    return build(std::make_index_sequence<sizeof...(Args)>{}, args...);
+  }
+
+private:
+  template <std::size_t... I, typename... M>
+  static constexpr auto build(std::index_sequence<I...> /*unused*/, M&... members) noexcept
+   -> field_slots<std::index_sequence<I...>, M...>
+  {
+    return {field_slot<I, M>{field_ref<M>{members}}...};
+  }
+};
+
+template <std::size_t I, typename M>
+constexpr auto field_slot_at(field_slot<I, M> const& slot) noexcept -> field_ref<M>
+{
+  return slot.ref_;
+}
+
+template <Aggregate T>
+constexpr auto get_field_slots(T& ref) noexcept
+{
+  return aggregate_lookup(field_slots_builder{}, ref);
+}
+
 template <typename T, auto A>
 [[nodiscard]] consteval auto function_name_member() noexcept -> std::string_view
 {
@@ -109,20 +160,22 @@ consteval auto deduce_field_name() -> decltype(auto)
 template <Aggregate T>
 struct field_names_factory
 {
-  static constexpr auto names = aggregate_lookup<T>(
-   [](auto&&... args) constexpr -> decltype(auto)
-   {
-     return std::make_tuple(field_ref{args}...);
-   });
+  static constexpr auto slots = aggregate_lookup<T>(field_slots_builder{});
 };
 
+/**
+ * @brief Static storage for the views returned by get_field_names
+ */
+template <Aggregate T, std::size_t I>
+inline constexpr auto field_name_literal = deduce_field_name<T, field_slot_at<I>(field_names_factory<T>::slots)>();
+
 template <Aggregate T>
-consteval auto get_field_names() noexcept -> decltype(auto)
+consteval auto get_field_names() noexcept
 {
-  return [&]<std::size_t... I>(std::index_sequence<I...>) constexpr -> decltype(auto)
+  return []<std::size_t... I>(std::index_sequence<I...>) constexpr
   {
-    return std::make_tuple(deduce_field_name<T, std::get<I>(field_names_factory<T>::names)>()...);
-  }(std::make_index_sequence<std::tuple_size_v<std::remove_cvref_t<decltype(field_names_factory<T>::names)>>>{});
+    return std::array<std::string_view, sizeof...(I)>{static_cast<std::string_view>(field_name_literal<T, I>)...};
+  }(std::make_index_sequence<aggregate_field_count<T>>{});
 }
 
 template <Aggregate T>
@@ -179,21 +232,9 @@ constexpr auto get_field_refs(T& ref) noexcept -> decltype(auto)
 }
 
 template <auto I, Aggregate T>
-constexpr auto get_field_ref(T& ref) noexcept -> decltype(auto)
+constexpr auto get_field_ref(T& ref) noexcept -> auto&
 {
-  return aggregate_lookup(
-   [](auto&&... args) constexpr -> decltype(auto)
-   {
-     return [&]<auto... Is>(std::index_sequence<Is...>) constexpr -> decltype(auto)
-     {
-       // NOLINTNEXTLINE
-       return [](decltype(reinterpret_cast<void const*>(Is))..., auto* nth, auto*...) -> decltype(auto)
-       {
-         return *nth;
-       }(&args...);
-     }(std::make_index_sequence<I>{});
-   },
-   ref);
+  return field_slot_at<I>(get_field_slots(ref)).member_;
 }
 
 template <auto I, Aggregate T>
@@ -208,12 +249,12 @@ auto transform_field_name(std::string_view name) -> std::string
 template <Aggregate T, typename Transform>
 auto get_cached_field_names() -> auto const&
 {
-  constexpr auto raw_names = get_field_names<T>();
+  [[maybe_unused]] constexpr auto raw_names = get_field_names<T>();
 
-  static auto field_names = [&]<std::size_t... I>(std::index_sequence<I...>) -> decltype(auto)
+  static auto field_names = [&]<std::size_t... I>(std::index_sequence<I...>)
   {
-    return std::make_tuple(transform_field_name<Transform>(std::get<I>(raw_names))...);
-  }(std::make_index_sequence<std::tuple_size_v<std::remove_cvref_t<decltype(raw_names)>>>{});
+    return std::array<std::string, sizeof...(I)>{transform_field_name<Transform>(raw_names[I])...};
+  }(std::make_index_sequence<aggregate_field_count<T>>{});
 
   return field_names;
 }
