@@ -351,7 +351,8 @@ void read_enum(T& obj, std::string_view slice)
   obj = static_cast<T>(value);
 }
 
-using aggregate_field_creator = auto (*)(parser_state*) -> in_context_base*;
+template <typename Class>
+using aggregate_field_creator = auto (*)(Class&, parser_state*) -> in_context_base*;
 
 template <typename Class, typename Config>
 class in_context_impl : public in_context_base
@@ -379,6 +380,21 @@ public:
   auto get() noexcept -> class_type&
   {
     return obj_;
+  }
+
+  /**
+   * A field that is itself a structure starts as @p current, the value its owner holds, so the keys its mapping leaves
+   * out keep the owner's defaults rather than fall back to those of the field's type. Containers and scalars start
+   * empty: what is read replaces them.
+   */
+  void start_from([[maybe_unused]] class_type const& current)
+    requires(!std::is_reference_v<Class>)
+  {
+    if constexpr ((ExplicitlyReflected<class_type> || Aggregate<class_type>) && !ContainerLike<class_type> &&
+                  !RuntimeTypeLike<class_type> && std::is_copy_assignable_v<class_type>)
+    {
+      obj_ = current;
+    }
   }
 
   template <typename Base, typename TClassType>
@@ -876,13 +892,15 @@ public:
     using tclass_type    = std::decay_t<TClassType>;
     in_context_base* ret = nullptr;
     for_each_field(
-     [&]<typename Decl>(tclass_type& /*lobj*/, Decl const& decl, auto) -> void
+     [&]<typename Decl>(tclass_type& lobj, Decl const& decl, auto) -> void
      {
        if (decl.template cache_key<transform_type>() == key)
        {
          using mem_value_type = typename Decl::MemTy;
 
-         ret             = parser->template create<in_context_impl<mem_value_type, Config>>();
+         auto field      = parser->template create<in_context_impl<mem_value_type, Config>>();
+         field->start_from(decl.value(lobj));
+         ret             = field;
          ret->post_init_ = [](in_context_base* mapping, parser_state* /*parser_ptr*/) -> void
          {
            auto object = static_cast<in_context_impl<mem_value_type, Config>*>(mapping);
@@ -929,17 +947,18 @@ public:
   }
 
   template <typename Base, typename TClassType, std::size_t I>
-  static auto create_aggregate_field(parser_state* parser) -> in_context_base*
+  static auto create_aggregate_field(TClassType& obj, parser_state* parser) -> in_context_base*
   {
     using type      = field_type<I, TClassType>;
     auto ret        = parser->template create<in_context_impl<type, Config>>();
+    ret->start_from(get_field_ref<I>(obj));
     ret->post_init_ = &post_init_aggregate<Base, TClassType, I>;
     return ret;
   }
 
   template <typename Base, typename TClassType, std::size_t... I>
   static constexpr auto aggregate_field_creators(std::index_sequence<I...> /*unused*/) noexcept
-   -> std::array<aggregate_field_creator, sizeof...(I)>
+   -> std::array<aggregate_field_creator<TClassType>, sizeof...(I)>
   {
     return {&create_aggregate_field<Base, TClassType, I>...};
   }
@@ -959,7 +978,7 @@ public:
       auto const  index       = find_field_name(field_names.data(), count, field_key);
       if (index < count)
       {
-        return creators[index](parser);
+        return creators[index](obj, parser);
       }
     }
 

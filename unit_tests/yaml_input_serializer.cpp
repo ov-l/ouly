@@ -1380,4 +1380,66 @@ small: 2
   }
 }
 
+namespace nested_defaults
+{
+struct Stop
+{
+  float height = 1.0F;
+  float level  = 2.0F;
+};
+
+struct Key
+{
+  int              angle = 0;
+  Stop             low   = {};
+  Stop             high  = {.height = 3.0F, .level = 2.0F};
+  std::vector<int> marks = {};
+};
+
+struct Keys
+{
+  Key day{.angle = 16};
+  Key night{.angle = -16, .low = {.height = 8.0F, .level = 9.0F}, .marks = {1, 2}};
+};
+
+struct Bound
+{
+  Key  key{.angle = 7};
+  int  other = 5;
+
+  static constexpr auto reflect() noexcept
+  {
+    return ouly::bind(ouly::bind<"key", &Bound::key>(), ouly::bind<"other", &Bound::other>());
+  }
+};
+} // namespace nested_defaults
+
+TEST_CASE("yaml parser: a nested structure keeps its owner's defaults", "[yaml][regression]")
+{
+  nested_defaults::Keys keys;
+  ouly::yml::from_string(keys, R"(
+night:
+  low:
+    level: 4
+  marks: [7]
+)");
+  REQUIRE(keys.day.angle == 16);
+  REQUIRE(keys.night.angle == -16);
+  REQUIRE(keys.night.low.height == 8.0F);
+  REQUIRE(keys.night.low.level == 4.0F);
+  REQUIRE(keys.night.high.height == 3.0F);
+  REQUIRE(keys.night.marks == std::vector<int>{7});
+
+  nested_defaults::Bound bound;
+  ouly::yml::from_string(bound, R"(
+key:
+  high:
+    level: 6
+)");
+  REQUIRE(bound.other == 5);
+  REQUIRE(bound.key.angle == 7);
+  REQUIRE(bound.key.high.height == 3.0F);
+  REQUIRE(bound.key.high.level == 6.0F);
+}
+
 // NOLINTEND
