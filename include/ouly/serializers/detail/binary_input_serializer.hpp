@@ -17,6 +17,7 @@
 
 #include "ouly/utility/user_config.hpp"
 #include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -132,7 +133,15 @@ public:
 
     size_type count = 0;
     visit(count);
-    ouly::detail::reserve(obj, count);
+    if constexpr (may_fast_path && has_fast_path)
+    {
+      require_remaining(count, sizeof(typename Class::value_type));
+    }
+    else if constexpr (!std::is_empty_v<typename Class::value_type>)
+    {
+      require_remaining(count, 1);
+    }
+    ouly::detail::reserve(obj, reserve_bound(count, sizeof(typename Class::value_type)));
 
     if constexpr (may_fast_path && has_fast_path)
     {
@@ -277,6 +286,51 @@ public:
   }
 
 private:
+  /**
+   * @brief Refuse a stored count that the rest of the stream cannot hold, before any room is made for it
+   * @note Only for a stream that offers `remaining()`. Its optional `fail()` reports the error the way its own short
+   * read does, otherwise this throws a visitor_error
+   */
+  void require_remaining([[maybe_unused]] size_type count, [[maybe_unused]] std::size_t min_entry_size)
+  {
+    if constexpr (requires(Stream& stream) {
+                    { stream.remaining() } -> std::convertible_to<std::size_t>;
+                  })
+    {
+      if (count > static_cast<std::size_t>(get().remaining()) / min_entry_size)
+      {
+        if constexpr (requires(Stream& stream) { stream.fail(); })
+        {
+          get().fail();
+        }
+        else
+        {
+          throw visitor_error(visitor_error::invalid_container);
+        }
+      }
+    }
+  }
+
+  /**
+   * @brief How many entries to reserve for a stored count: no more than the rest of the stream could hold raw
+   * @note An entry may take fewer bytes in the stream than in memory, so a count that passes require_remaining() could
+   * still ask for many times the size of the stream. The container grows past this bound if the entries are there
+   */
+  auto reserve_bound(size_type count, [[maybe_unused]] std::size_t entry_size) -> size_type
+  {
+    if constexpr (requires(Stream& stream) {
+                    { stream.remaining() } -> std::convertible_to<std::size_t>;
+                  })
+    {
+      auto const fits = static_cast<std::size_t>(get().remaining()) / entry_size;
+      return fits < count ? static_cast<size_type>(fits) : count;
+    }
+    else
+    {
+      return count;
+    }
+  }
+
   auto read_id() -> uint32_t
   {
     if (object_id_ == 0)
@@ -290,6 +344,7 @@ private:
   {
     size_type count = 0;
     visit(count);
+    require_remaining(count, 1);
     std::string buffer;
     buffer.resize(count);
     // NOLINTNEXTLINE
