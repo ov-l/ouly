@@ -106,9 +106,12 @@ TEST_CASE("blackboard: an erased entry is not found until it is emplaced again",
   REQUIRE(second == first);
   REQUIRE(*second == "second");
 
-  board.emplace<std::uint32_t>(std::type_index(typeid(std::uint32_t)), 7U);
-  board.erase<std::uint32_t>();
-  REQUIRE(board.get_if<std::uint32_t>() == nullptr);
+  ouly::blackboard<ouly::cfg::map<std::unordered_map>> typed;
+  typed.emplace<std::uint32_t>(7U);
+  REQUIRE(typed.contains<std::uint32_t>());
+  typed.erase<std::uint32_t>();
+  REQUIRE(typed.get_if<std::uint32_t>() == nullptr);
+  REQUIRE_FALSE(typed.contains<std::uint32_t>());
 }
 
 TEST_CASE("blackboard: Test swap functionality", "[blackboard][swap]")

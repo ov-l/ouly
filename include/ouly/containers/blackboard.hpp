@@ -98,7 +98,7 @@ public:
   auto get(key_type k) noexcept -> T&
   {
     auto it = lookup_.find(k);
-    OULY_ASSERT(it != lookup_.end());
+    OULY_ASSERT(it != lookup_.end() && it->second.destructor_ != nullptr);
     // NOLINTNEXTLINE
     return *reinterpret_cast<T*>(it->second.data_);
   }
@@ -181,10 +181,10 @@ public:
   }
 
   template <typename T>
-  void contains() const noexcept
+  auto contains() const noexcept -> bool
     requires(is_type_indexed)
   {
-    contains(std::type_index(typeid(T)));
+    return contains(std::type_index(typeid(T)));
   }
 
   auto contains(key_type index) const noexcept -> bool
