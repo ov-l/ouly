@@ -120,7 +120,8 @@ public:
   auto get_if(key_type k) noexcept -> T*
   {
     auto it = lookup_.find(k);
-    if (it == lookup_.end())
+    // An erased entry keeps its storage for the next emplace, with no destructor to mark it empty.
+    if (it == lookup_.end() || it->second.destructor_ == nullptr)
     {
       return nullptr;
     }

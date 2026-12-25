@@ -88,6 +88,29 @@ TEST_CASE("blackboard: push_back", "[blackboard][push_back]")
   ouly::blackboard<ouly::config<ouly::cfg::name_map<custom_map>>> map;
 }
 
+TEST_CASE("blackboard: an erased entry is not found until it is emplaced again", "[blackboard][erase]")
+{
+  ouly::blackboard board;
+  board.emplace<std::string>("name", "first");
+  auto const* const first = board.get_if<std::string>("name");
+  REQUIRE(first != nullptr);
+
+  board.erase("name");
+  REQUIRE(board.get_if<std::string>("name") == nullptr);
+  REQUIRE_FALSE(board.contains("name"));
+  board.erase("name");
+  REQUIRE(board.get_if<std::string>("name") == nullptr);
+
+  board.emplace<std::string>("name", "second");
+  auto const* const second = board.get_if<std::string>("name");
+  REQUIRE(second == first);
+  REQUIRE(*second == "second");
+
+  board.emplace<std::uint32_t>(std::type_index(typeid(std::uint32_t)), 7U);
+  board.erase<std::uint32_t>();
+  REQUIRE(board.get_if<std::uint32_t>() == nullptr);
+}
+
 TEST_CASE("blackboard: Test swap functionality", "[blackboard][swap]")
 {
   ouly::blackboard board1;
